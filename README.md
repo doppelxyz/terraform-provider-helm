@@ -12,6 +12,12 @@ This is the [Helm](https://github.com/kubernetes/helm) provider for [Terraform](
 
 This provider allows you to install and manage [Helm Charts](https://artifacthub.io/packages/search?kind=0&sort=relevance&page=1) in your Kubernetes cluster using Terraform.
 
+## Release
+
+Releases are published only by the `release` workflow (`workflow_dispatch`). `naveenOnarayanan` and `dduzgun-security` are the only actors who can start it. The `helm-provider-release` environment then requires approval from the other of those two people before GoReleaser runs.
+
+The workflow reads `version/VERSION` on the selected commit, tags `v<version>`, and uploads a signed GitHub release. The Terraform Registry serves that release as `doppelxyz/helm`. Repository secrets `GPG_PRIVATE_KEY` and `PASSPHRASE` must be set, and the repository must be published once in the Terraform Registry, before the first release is visible to `terraform init`.
+
 
 ## Contents
 
