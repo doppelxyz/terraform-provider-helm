@@ -1,0 +1,3 @@
+```release-note:bug
+`resource/helm_release`: Retain `set_wo` values across unrelated updates without clobbering list inputs, keep `set_wo` values out of `metadata.values` and `manifest`/`resources` (including on `Read` and under `reuse_values`), and require `set_wo_revision` when `set_wo` is set.
+```
