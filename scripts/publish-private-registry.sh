@@ -11,7 +11,7 @@
 #   GPG_PRIVATE_KEY   ASCII-armored secret key for GPG_KEY_ID
 # Optional environment:
 #   GPG_PASSPHRASE    passphrase for that key; empty when the key has none
-#   GPG_KEY_ID        defaults to the key already registered for doppel/helm
+#   GPG_KEY_ID        defaults to the key registered for this machine's uploader
 
 set -euo pipefail
 
@@ -19,7 +19,7 @@ TFC_API="${TFC_API:-https://app.terraform.io/api/v2}"
 TFC_ORGANIZATION="${TFC_ORGANIZATION:-doppel}"
 TFC_NAMESPACE="${TFC_NAMESPACE:-doppel}"
 PROVIDER_NAME="${PROVIDER_NAME:-helm}"
-GPG_KEY_ID="${GPG_KEY_ID:-3A1DD80DE066C1C7}"
+GPG_KEY_ID="${GPG_KEY_ID:-BA0CEFEAFB60F16A}"
 GPG_PASSPHRASE="${GPG_PASSPHRASE:-}"
 
 : "${TFC_API_TOKEN:?TFC_API_TOKEN is required}"
