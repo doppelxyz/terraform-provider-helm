@@ -73,10 +73,45 @@ jobs:
 
       - name: Import GPG key
         id: import_gpg
-        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.PASSPHRASE }}
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "${HOME}/.gnupg"
+          chmod 700 "${HOME}/.gnupg"
+          printf '%s\n' \
+            'allow-loopback-pinentry' \
+            'allow-preset-passphrase' \
+            'default-cache-ttl 3600' \
+            'max-cache-ttl 3600' > "${HOME}/.gnupg/gpg-agent.conf"
+          printf '%s\n' 'pinentry-mode loopback' > "${HOME}/.gnupg/gpg.conf"
+          gpgconf --kill gpg-agent || true
+
+          keyfile="$(mktemp)"
+          trap 'rm -f "${keyfile}"' EXIT
+          if printf '%s' "${GPG_PRIVATE_KEY}" | grep -q 'BEGIN PGP'; then
+            printf '%s' "${GPG_PRIVATE_KEY}" | sed 's/\\n/\n/g' > "${keyfile}"
+            printf '\n' >> "${keyfile}"
+          else
+            printf '%s' "${GPG_PRIVATE_KEY}" | tr -d '[:space:]' | base64 --decode > "${keyfile}"
+          fi
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --import "${keyfile}" 3<<<"${PASSPHRASE}"
+
+          fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
+          if [ -z "${fingerprint}" ]; then
+            echo "::error::No secret key was imported."
+            exit 1
+          fi
+          # GoReleaser calls gpg --batch --detach-sign with no passphrase flag.
+          # Preset every keygrip so the signing subkey is unlocked too.
+          while read -r keygrip; do
+            [ -n "${keygrip}" ] || continue
+            printf '%s' "${PASSPHRASE}" | /usr/lib/gnupg/gpg-preset-passphrase --preset "${keygrip}"
+          done < <(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "grp" { print $10 }')
+          echo "fingerprint=${fingerprint}" >> "${GITHUB_OUTPUT}"
 
       - name: Tag the release commit
         run: |
@@ -85,9 +120,12 @@ jobs:
           git tag "${{ steps.version.outputs.tag }}"
 
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          args: release --clean
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          # Install outside the module so this does not edit go.mod.
+          ( cd "${RUNNER_TEMP}" && go install github.com/goreleaser/goreleaser/v2@v2.12.7 )
+          goreleaser release --clean

@@ -16,7 +16,7 @@ This provider allows you to install and manage [Helm Charts](https://artifacthub
 
 Releases are published only by the `release` workflow (`workflow_dispatch`). `naveenOnarayanan` and `dduzgun-security` are the only actors who can start it. The `helm-provider-release` environment then requires approval from the other of those two people before GoReleaser runs.
 
-The workflow reads `version/VERSION` on the selected commit, tags `v<version>`, and uploads a signed GitHub release. The Terraform Registry serves that release as `doppelxyz/helm`. Repository secrets `GPG_PRIVATE_KEY` and `PASSPHRASE` must be set, and the repository must be published once in the Terraform Registry, before the first release is visible to `terraform init`.
+The workflow reads `version/VERSION` on the selected commit, tags `v<version>`, and uploads a signed GitHub release. The Terraform Registry serves that release as `doppelxyz/helm`. Repository secrets `GPG_PRIVATE_KEY` (ASCII-armored or base64) and `PASSPHRASE` must be set. The workflow imports that key with `gpg` and installs GoReleaser with `go install`. The repository must be published once in the Terraform Registry before the first release is visible to `terraform init`.
 
 
 ## Contents
