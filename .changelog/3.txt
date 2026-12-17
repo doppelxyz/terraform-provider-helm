@@ -1,0 +1,3 @@
+```release-note:bug
+`resource/helm_release`: Mark `metadata.values` as sensitive and redact `set_sensitive` values from it, including values set through list-index paths such as `extraEnv[0].value`.
+```
