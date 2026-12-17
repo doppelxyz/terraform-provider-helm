@@ -2270,7 +2270,29 @@ You should update the version in your configuration to %[2]q, or remove the vers
 		plan.Metadata = types.ObjectUnknown(metadataAttrTypes())
 	}
 
+	// Terraform can only mark metadata.values sensitive in a plan when
+	// metadata itself is known. A wholly unknown object makes every plan warn
+	// that values "will no longer be marked as sensitive".
+	if plan.Metadata.IsUnknown() {
+		plan.Metadata = unknownMetadata()
+	}
+
 	resp.Plan.Set(ctx, &plan)
+}
+
+// unknownMetadata is a known metadata object whose attributes are all unknown.
+func unknownMetadata() types.Object {
+	attrTypes := metadataAttrTypes()
+	attrs := make(map[string]attr.Value, len(attrTypes))
+	for name, t := range attrTypes {
+		switch t {
+		case types.Int64Type:
+			attrs[name] = types.Int64Unknown()
+		default:
+			attrs[name] = types.StringUnknown()
+		}
+	}
+	return types.ObjectValueMust(attrTypes, attrs)
 }
 
 // TODO: write unit test, always returns true for recomputing the metadata
