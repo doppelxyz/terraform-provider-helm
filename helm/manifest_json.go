@@ -57,6 +57,9 @@ func convertYAMLManifestToJSON(manifest string) (string, error) {
 				h := hashSensitiveValue(string(v))
 				secret.Data[k] = []byte(h)
 			}
+			for k, v := range secret.StringData {
+				secret.StringData[k] = hashSensitiveValue(v)
+			}
 
 			jsonbytes, err = json.Marshal(secret)
 			if err != nil {

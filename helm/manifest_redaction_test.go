@@ -127,6 +127,21 @@ spec:
 	assert.Contains(t, redacted, "(sensitive value")
 }
 
+func TestConvertYAMLManifestToJSON_RedactsSecretStringData(t *testing.T) {
+	manifest := `apiVersion: v1
+kind: Secret
+metadata:
+  name: app-secrets
+type: Opaque
+stringData:
+  DB_PASSWORD: dummy-wo-stringdata-secret
+`
+	jsonManifest, err := convertYAMLManifestToJSON(manifest)
+	require.NoError(t, err)
+	assert.NotContains(t, jsonManifest, "dummy-wo-stringdata-secret")
+	assert.Contains(t, jsonManifest, "(sensitive value")
+}
+
 func TestJSONEscapedForm(t *testing.T) {
 	for name, tc := range map[string]struct {
 		value string

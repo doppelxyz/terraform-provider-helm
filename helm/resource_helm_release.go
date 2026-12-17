@@ -10,8 +10,10 @@ import (
 	"net/url"
 	"os"
 	pathpkg "path"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -47,11 +49,12 @@ import (
 )
 
 var (
-	_ resource.Resource                 = &HelmRelease{}
-	_ resource.ResourceWithModifyPlan   = &HelmRelease{}
-	_ resource.ResourceWithImportState  = &HelmRelease{}
-	_ resource.ResourceWithIdentity     = &HelmRelease{}
-	_ resource.ResourceWithUpgradeState = &HelmRelease{}
+	_ resource.Resource                   = &HelmRelease{}
+	_ resource.ResourceWithModifyPlan     = &HelmRelease{}
+	_ resource.ResourceWithImportState    = &HelmRelease{}
+	_ resource.ResourceWithIdentity       = &HelmRelease{}
+	_ resource.ResourceWithUpgradeState   = &HelmRelease{}
+	_ resource.ResourceWithValidateConfig = &HelmRelease{}
 )
 
 type HelmRelease struct {
@@ -707,21 +710,242 @@ func (r *HelmRelease) Configure(ctx context.Context, req resource.ConfigureReque
 	r.meta = meta
 }
 
-const sensitiveContentValue = "(sensitive value)"
+const (
+	sensitiveContentValue = "(sensitive value)"
+	privateSetWOPathsKey  = "set_wo_paths"
+)
+
+type privateStateReader interface {
+	GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
+}
+
+type privateStateWriter interface {
+	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
+}
+
+type setPathSegment struct {
+	key     string
+	index   int
+	isIndex bool
+}
+
+func parseSetPath(valuePath string) ([]setPathSegment, bool) {
+	if valuePath == "" {
+		return nil, false
+	}
+	var segments []setPathSegment
+	var cur strings.Builder
+	inKey := true
+	i := 0
+	for i < len(valuePath) {
+		c := valuePath[i]
+		switch c {
+		case '\\':
+			if !inKey || i+1 >= len(valuePath) {
+				return nil, false
+			}
+			r, size := utf8.DecodeRuneInString(valuePath[i+1:])
+			cur.WriteRune(r)
+			i += 1 + size
+		case '.':
+			if inKey {
+				if cur.Len() == 0 {
+					return nil, false
+				}
+				segments = append(segments, setPathSegment{key: cur.String()})
+				cur.Reset()
+			}
+			inKey = true
+			i++
+		case '[':
+			if inKey {
+				if cur.Len() == 0 {
+					return nil, false
+				}
+				segments = append(segments, setPathSegment{key: cur.String()})
+				cur.Reset()
+				inKey = false
+			}
+			end := strings.IndexByte(valuePath[i+1:], ']')
+			if end <= 0 {
+				return nil, false
+			}
+			idx, err := strconv.Atoi(valuePath[i+1 : i+1+end])
+			if err != nil || idx < 0 {
+				return nil, false
+			}
+			segments = append(segments, setPathSegment{index: idx, isIndex: true})
+			i += end + 2
+		default:
+			if !inKey {
+				return nil, false
+			}
+			cur.WriteByte(c)
+			i++
+		}
+	}
+	if inKey {
+		if cur.Len() == 0 {
+			return nil, false
+		}
+		segments = append(segments, setPathSegment{key: cur.String()})
+	}
+	return segments, len(segments) > 0
+}
 
 func cloakSetValue(values map[string]interface{}, valuePath string) {
-	pathKeys := strings.Split(valuePath, ".")
-	sensitiveKey := pathKeys[len(pathKeys)-1]
-	parentPathKeys := pathKeys[:len(pathKeys)-1]
-	m := values
-	for _, key := range parentPathKeys {
-		v, ok := m[key].(map[string]interface{})
+	if values == nil {
+		return
+	}
+	segments, ok := parseSetPath(valuePath)
+	if !ok {
+		return
+	}
+	var cur interface{} = values
+	for _, seg := range segments[:len(segments)-1] {
+		if seg.isIndex {
+			s, ok := cur.([]interface{})
+			if !ok || seg.index < 0 || seg.index >= len(s) {
+				return
+			}
+			cur = s[seg.index]
+			continue
+		}
+		m, ok := cur.(map[string]interface{})
 		if !ok {
 			return
 		}
-		m = v
+		next, exists := m[seg.key]
+		if !exists {
+			return
+		}
+		cur = next
 	}
-	m[sensitiveKey] = sensitiveContentValue
+
+	last := segments[len(segments)-1]
+	if last.isIndex {
+		s, ok := cur.([]interface{})
+		if !ok || last.index < 0 || last.index >= len(s) {
+			return
+		}
+		s[last.index] = sensitiveContentValue
+		return
+	}
+	m, ok := cur.(map[string]interface{})
+	if !ok {
+		return
+	}
+	if _, exists := m[last.key]; exists {
+		m[last.key] = sensitiveContentValue
+	}
+}
+
+func hasNonEmptySetWO(model *HelmReleaseModel) bool {
+	return model != nil && !model.SetWO.IsNull() && !model.SetWO.IsUnknown() && len(model.SetWO.Elements()) > 0
+}
+
+func (r *HelmRelease) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config HelmReleaseModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if hasNonEmptySetWO(&config) && config.SetWORevision.IsNull() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("set_wo_revision"),
+			"Missing set_wo_revision",
+			`set_wo_revision must be set (at least 1) when set_wo is non-empty.`,
+		)
+	}
+}
+
+func extractSetWOPaths(ctx context.Context, model *HelmReleaseModel) ([]string, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if model == nil || model.SetWO.IsUnknown() || model.SetWO.IsNull() {
+		return nil, diags
+	}
+	var setvals []setResourceModel
+	diags.Append(model.SetWO.ElementsAs(ctx, &setvals, false)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	paths := make([]string, 0, len(setvals))
+	seen := make(map[string]struct{}, len(setvals))
+	for _, set := range setvals {
+		if set.Name.IsNull() || set.Name.IsUnknown() {
+			continue
+		}
+		name := set.Name.ValueString()
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		paths = append(paths, name)
+	}
+	return paths, diags
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for _, s := range a {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	for _, s := range b {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func getPrivateSetWOPaths(ctx context.Context, priv privateStateReader) ([]string, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if priv == nil {
+		return nil, diags
+	}
+	raw, getDiags := priv.GetKey(ctx, privateSetWOPathsKey)
+	diags.Append(getDiags...)
+	if diags.HasError() || len(raw) == 0 {
+		return nil, diags
+	}
+	var paths []string
+	if err := json.Unmarshal(raw, &paths); err != nil {
+		diags.AddError("Error decoding private state", fmt.Sprintf("Unable to decode %s from private state: %s", privateSetWOPathsKey, err))
+		return nil, diags
+	}
+	return paths, diags
+}
+
+func setPrivateSetWOPaths(ctx context.Context, priv privateStateWriter, paths []string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if priv == nil {
+		return diags
+	}
+	if len(paths) == 0 {
+		return priv.SetKey(ctx, privateSetWOPathsKey, nil)
+	}
+	raw, err := json.Marshal(paths)
+	if err != nil {
+		diags.AddError("Error encoding private state", fmt.Sprintf("Unable to encode %s for private state: %s", privateSetWOPathsKey, err))
+		return diags
+	}
+	return priv.SetKey(ctx, privateSetWOPathsKey, raw)
 }
 
 func mergeMaps(a, b map[string]interface{}) map[string]interface{} {
@@ -834,15 +1058,27 @@ func (r *HelmRelease) Create(ctx context.Context, req resource.CreateRequest, re
 		return
 	}
 
+	var woPaths []string
+	var woValues []string
 	if config.SetWORevision.ValueInt64() > 0 {
-		woValues, woDiags := getWriteOnlyValues(ctx, &config)
+		woDiags := applyWriteOnlyValues(ctx, &config, values)
 		resp.Diagnostics.Append(woDiags...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if len(woValues) > 0 {
-			values = mergeMaps(values, woValues)
+		woPaths, woDiags = extractSetWOPaths(ctx, &config)
+		resp.Diagnostics.Append(woDiags...)
+		if resp.Diagnostics.HasError() {
+			return
 		}
+		woValues = sensitiveSetValues(ctx, config.SetWO)
+	} else if hasNonEmptySetWO(&config) {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("set_wo_revision"),
+			"Missing set_wo_revision",
+			`set_wo_revision must be set (at least 1) when set_wo is non-empty.`,
+		)
+		return
 	}
 
 	err = isChartInstallable(c)
@@ -956,6 +1192,7 @@ func (r *HelmRelease) Create(ctx context.Context, req resource.CreateRequest, re
 		return
 	}
 
+	woActive := state.SetWORevision.ValueInt64() > 0 || len(woPaths) > 0
 	if err != nil && rel != nil {
 		exists, existsDiags := resourceReleaseExists(ctx, state.Name.ValueString(), state.Namespace.ValueString(), meta)
 		resp.Diagnostics.Append(existsDiags...)
@@ -967,7 +1204,7 @@ func (r *HelmRelease) Create(ctx context.Context, req resource.CreateRequest, re
 			return
 		}
 
-		diags := setReleaseAttributes(ctx, &state, resp.Identity, rel, meta)
+		diags := setReleaseAttributesWithWO(ctx, &state, resp.Identity, rel, meta, woPaths, woValues, woActive, false)
 		resp.Diagnostics.Append(diags...)
 		if resp.Diagnostics.HasError() {
 			return
@@ -979,7 +1216,12 @@ func (r *HelmRelease) Create(ctx context.Context, req resource.CreateRequest, re
 		return
 	}
 
-	diags = setReleaseAttributes(ctx, &state, resp.Identity, rel, meta)
+	resp.Diagnostics.Append(setPrivateSetWOPaths(ctx, resp.Private, woPaths)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	diags = setReleaseAttributesWithWO(ctx, &state, resp.Identity, rel, meta, woPaths, woValues, woActive, false)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -1051,7 +1293,14 @@ func (r *HelmRelease) Read(ctx context.Context, req resource.ReadRequest, resp *
 		return
 	}
 
-	diags = setReleaseAttributes(ctx, &state, resp.Identity, release, meta)
+	woPaths, diags := getPrivateSetWOPaths(ctx, req.Private)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	woActive := state.SetWORevision.ValueInt64() > 0 || len(woPaths) > 0
+	diags = setReleaseAttributesWithWO(ctx, &state, resp.Identity, release, meta, woPaths, nil, woActive, true)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		resp.Diagnostics.AddError(
@@ -1124,19 +1373,19 @@ func (r *HelmRelease) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
-	c, path, chartDiags := getChart(ctx, &plan, meta, chartName, cpo)
+	c, chartPath, chartDiags := getChart(ctx, &plan, meta, chartName, cpo)
 	resp.Diagnostics.Append(chartDiags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	// Check and update the chart's depenedcies if it's needed
-	updated, depDiags := checkChartDependencies(ctx, &plan, c, path, meta)
+	updated, depDiags := checkChartDependencies(ctx, &plan, c, chartPath, meta)
 	resp.Diagnostics.Append(depDiags...)
 	if resp.Diagnostics.HasError() {
 		return
 	} else if updated {
-		c, err = loader.Load(path)
+		c, err = loader.Load(chartPath)
 		if err != nil {
 			resp.Diagnostics.AddError("Error loading chart", fmt.Sprintf("Could not load chart: %s", err))
 			return
@@ -1181,20 +1430,44 @@ func (r *HelmRelease) Update(ctx context.Context, req resource.UpdateRequest, re
 			client.PostRenderer = pr
 		}
 	}
+	priorWOPaths, diags := getPrivateSetWOPaths(ctx, req.Private)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	values, valuesDiags := getValues(ctx, &plan)
 	resp.Diagnostics.Append(valuesDiags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if plan.SetWORevision.ValueInt64() > state.SetWORevision.ValueInt64() {
-		woValues, woDiags := getWriteOnlyValues(ctx, &config)
+
+	var curWOPaths []string
+	var woValues []string
+	if plan.SetWORevision.ValueInt64() > 0 {
+		woDiags := applyWriteOnlyValues(ctx, &config, values)
 		resp.Diagnostics.Append(woDiags...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if len(woValues) > 0 {
-			values = mergeMaps(values, woValues)
+		curWOPaths, woDiags = extractSetWOPaths(ctx, &config)
+		resp.Diagnostics.Append(woDiags...)
+		if resp.Diagnostics.HasError() {
+			return
 		}
+		woValues = sensitiveSetValues(ctx, config.SetWO)
+	} else if hasNonEmptySetWO(&config) {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("set_wo_revision"),
+			"Missing set_wo_revision",
+			`set_wo_revision must be set (at least 1) when set_wo is non-empty.`,
+		)
+		return
+	}
+
+	nextWOPaths := curWOPaths
+	if plan.ReuseValues.ValueBool() && !plan.ResetValues.ValueBool() {
+		nextWOPaths = mergeUniqueStrings(priorWOPaths, curWOPaths)
 	}
 
 	name := plan.Name.ValueString()
@@ -1204,7 +1477,13 @@ func (r *HelmRelease) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
-	diags = setReleaseAttributes(ctx, &plan, resp.Identity, release, meta)
+	resp.Diagnostics.Append(setPrivateSetWOPaths(ctx, resp.Private, nextWOPaths)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	woActive := plan.SetWORevision.ValueInt64() > 0 || len(nextWOPaths) > 0
+	diags = setReleaseAttributesWithWO(ctx, &plan, resp.Identity, release, meta, nextWOPaths, woValues, woActive, false)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -1412,28 +1691,30 @@ func getChart(ctx context.Context, model *HelmReleaseModel, m *Meta, name string
 	return c, path, diags
 }
 
-func getWriteOnlyValues(ctx context.Context, model *HelmReleaseModel) (map[string]interface{}, diag.Diagnostics) {
-	base := map[string]interface{}{}
-	diags := diag.Diagnostics{}
-
-	if !model.SetWO.IsUnknown() && !model.SetWO.IsNull() {
-		tflog.Debug(ctx, "Processing SetWO attribute")
-		var setvals []setResourceModel
-		setDiags := model.SetWO.ElementsAs(ctx, &setvals, false)
+func applyWriteOnlyValues(ctx context.Context, model *HelmReleaseModel, base map[string]interface{}) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if model == nil || model.SetWO.IsUnknown() || model.SetWO.IsNull() {
+		return diags
+	}
+	tflog.Debug(ctx, "Processing SetWO attribute")
+	var setvals []setResourceModel
+	setDiags := model.SetWO.ElementsAs(ctx, &setvals, false)
+	diags.Append(setDiags...)
+	if diags.HasError() {
+		return diags
+	}
+	for _, set := range setvals {
+		if set.Name.IsUnknown() || set.Value.IsUnknown() || set.Type.IsUnknown() {
+			diags.AddError("Unknown write-only value", "set_wo contains an unknown value during apply.")
+			return diags
+		}
+		setDiags := getValueRedacted(base, set, true)
 		diags.Append(setDiags...)
 		if diags.HasError() {
-			return nil, diags
-		}
-		for _, set := range setvals {
-			setDiags := getValue(base, set)
-			diags.Append(setDiags...)
-			if diags.HasError() {
-				return nil, diags
-			}
+			return diags
 		}
 	}
-
-	return base, diags
+	return diags
 }
 
 func getValues(ctx context.Context, model *HelmReleaseModel) (map[string]interface{}, diag.Diagnostics) {
@@ -1543,27 +1824,38 @@ func getValues(ctx context.Context, model *HelmReleaseModel) (map[string]interfa
 }
 
 func getValue(base map[string]interface{}, set setResourceModel) diag.Diagnostics {
+	return getValueRedacted(base, set, false)
+}
+
+func getValueRedacted(base map[string]interface{}, set setResourceModel, redactValue bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	name := set.Name.ValueString()
 	value := set.Value.ValueString()
 	valueType := set.Type.ValueString()
 
+	formatVal := func(v string) string {
+		if redactValue {
+			return sensitiveContentValue
+		}
+		return v
+	}
+
 	switch valueType {
 	case "auto", "":
 		if err := strvals.ParseInto(fmt.Sprintf("%s=%s", name, value), base); err != nil {
-			diags.AddError("Failed parsing value", fmt.Sprintf("Failed parsing key %q with value %s: %s", name, value, err))
+			diags.AddError("Failed parsing value", fmt.Sprintf("Failed parsing key %q with value %s: %s", name, formatVal(value), err))
 			return diags
 		}
 	case "string":
 		if err := strvals.ParseIntoString(fmt.Sprintf("%s=%s", name, value), base); err != nil {
-			diags.AddError("Failed parsing string value", fmt.Sprintf("Failed parsing key %q with value %s: %s", name, value, err))
+			diags.AddError("Failed parsing string value", fmt.Sprintf("Failed parsing key %q with value %s: %s", name, formatVal(value), err))
 			return diags
 		}
 	case "literal":
 		var literal interface{}
 		if err := yaml.Unmarshal([]byte(fmt.Sprintf("%s: %s", name, value)), &literal); err != nil {
-			diags.AddError("Failed parsing literal value", fmt.Sprintf("Key %q with literal value %s: %s", name, value, err))
+			diags.AddError("Failed parsing literal value", fmt.Sprintf("Key %q with literal value %s: %s", name, formatVal(value), err))
 			return diags
 		}
 
@@ -1587,14 +1879,32 @@ func deepCloneMap(m map[string]interface{}) map[string]interface{} {
 
 	clone := make(map[string]interface{}, len(m))
 	for k, v := range m {
-		switch val := v.(type) {
-		case map[string]interface{}:
-			clone[k] = deepCloneMap(val)
-		default:
-			clone[k] = v
-		}
+		clone[k] = deepCloneValue(v)
 	}
 	return clone
+}
+
+func deepCloneSlice(s []interface{}) []interface{} {
+	if s == nil {
+		return nil
+	}
+
+	clone := make([]interface{}, len(s))
+	for i, v := range s {
+		clone[i] = deepCloneValue(v)
+	}
+	return clone
+}
+
+func deepCloneValue(v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		return deepCloneMap(val)
+	case []interface{}:
+		return deepCloneSlice(val)
+	default:
+		return v
+	}
 }
 
 func logValues(ctx context.Context, values map[string]interface{}, state *HelmReleaseModel) diag.Diagnostics {
@@ -1616,30 +1926,42 @@ func logValues(ctx context.Context, values map[string]interface{}, state *HelmRe
 }
 
 // cloakedValuesJSON encodes a release's values for metadata.values. Path
-// cloaking misses list-index paths, so every set_sensitive value is also
-// redacted wherever it appears in the encoded JSON.
+// cloaking covers map and list-index paths, and every set_sensitive value is
+// also redacted wherever it appears in the encoded JSON.
 func cloakedValuesJSON(ctx context.Context, config map[string]interface{}, state *HelmReleaseModel) (string, error) {
+	return cloakedValuesJSONWithPaths(ctx, config, state, nil)
+}
+
+func cloakedValuesJSONWithPaths(ctx context.Context, config map[string]interface{}, state *HelmReleaseModel, woPaths []string) (string, error) {
 	configClone := deepCloneMap(config)
 	cloakSetValues(configClone, state)
+	for _, woPath := range woPaths {
+		cloakSetValue(configClone, woPath)
+	}
 	v, err := json.Marshal(configClone)
 	if err != nil {
 		return "", err
 	}
-	return redactSensitiveValues(string(v), sensitiveSetValues(ctx, state.SetSensitive)), nil
+	var sensitive []string
+	if state != nil {
+		sensitive = sensitiveSetValues(ctx, state.SetSensitive)
+	}
+	return redactSensitiveValues(string(v), sensitive), nil
 }
 
 func cloakSetValues(config map[string]interface{}, state *HelmReleaseModel) {
-	if !state.SetSensitive.IsNull() {
-		var setSensitiveList []setResourceModel
-		diags := state.SetSensitive.ElementsAs(context.Background(), &setSensitiveList, false)
-		if diags.HasError() {
-			// Handle diagnostics error
-			return
-		}
+	if state == nil || state.SetSensitive.IsNull() || state.SetSensitive.IsUnknown() {
+		return
+	}
+	var setSensitiveList []setResourceModel
+	diags := state.SetSensitive.ElementsAs(context.Background(), &setSensitiveList, false)
+	if diags.HasError() {
+		// Handle diagnostics error
+		return
+	}
 
-		for _, set := range setSensitiveList {
-			cloakSetValue(config, set.Name.ValueString())
-		}
+	for _, set := range setSensitiveList {
+		cloakSetValue(config, set.Name.ValueString())
 	}
 }
 
@@ -1681,7 +2003,14 @@ func versionsEqual(a, b string) bool {
 }
 
 func setReleaseAttributes(ctx context.Context, state *HelmReleaseModel, identity *tfsdk.ResourceIdentity, r *release.Release, meta *Meta) diag.Diagnostics {
+	return setReleaseAttributesWithWO(ctx, state, identity, r, meta, nil, nil, state.SetWORevision.ValueInt64() > 0, true)
+}
+
+func setReleaseAttributesWithWO(ctx context.Context, state *HelmReleaseModel, identity *tfsdk.ResourceIdentity, r *release.Release, meta *Meta, woPaths []string, woValues []string, woActive bool, isRead bool) diag.Diagnostics {
 	var diags diag.Diagnostics
+	priorManifest := state.Manifest
+	priorResources := state.Resources
+
 	// Update state with attributes from the helm release
 	state.Resources = types.MapNull(types.StringType)
 	state.Manifest = types.StringNull()
@@ -1705,10 +2034,12 @@ func setReleaseAttributes(ctx context.Context, state *HelmReleaseModel, identity
 		return diags
 	}
 
-	// Cloak sensitive values in the release config
-	values := "{}"
-	if r.Config != nil {
-		v, err := cloakedValuesJSON(ctx, r.Config, state)
+	// NOTE Don't retrieve values if write-only is being used (or retained in
+	// Helm config via reuse_values). It is not possible to pick out all
+	// write-only values at read time because write-only values are ephemeral.
+	valuesstr := types.StringValue("{}")
+	if !woActive && r.Config != nil {
+		v, err := cloakedValuesJSONWithPaths(ctx, r.Config, state, woPaths)
 		if err != nil {
 			diags.AddError(
 				"Error marshaling values",
@@ -1716,46 +2047,49 @@ func setReleaseAttributes(ctx context.Context, state *HelmReleaseModel, identity
 			)
 			return diags
 		}
-		values = v
+		valuesstr = types.StringValue(v)
 	}
 
 	// Handling the helm release if manifest experiment is enabled
 	if meta.ExperimentEnabled("manifest") {
-		jsonManifest, err := convertYAMLManifestToJSON(r.Manifest)
-		if err != nil {
-			diags.AddError(
-				"Error converting manifest to JSON",
-				fmt.Sprintf("Unable to convert manifest to JSON: %s", err),
-			)
-			return diags
-		}
-		sensitiveValues := sensitiveSetValues(ctx, state.SetSensitive)
-		manifest := redactSensitiveValues(string(jsonManifest), sensitiveValues)
-		state.Manifest = types.StringValue(manifest)
-
-		resources, resDiags := getLiveResources(ctx, r, meta, sensitiveValues)
-		diags.Append(resDiags...)
-
-		if !resDiags.HasError() {
-			resMap, resConvDiags := mapToTerraformStringMap(ctx, resources)
-			diags.Append(resConvDiags...)
-
-			if resConvDiags.HasError() {
-				state.Resources = types.MapValueMust(types.StringType, map[string]attr.Value{})
-			} else {
-				state.Resources = resMap
-			}
+		if isRead && woActive {
+			// Write-only values are not available during Read; keep the already-redacted
+			// manifest and resources from Create/Update rather than overwriting non-Secret
+			// objects (like Deployment env vars) with unredacted values.
+			state.Manifest = priorManifest
+			state.Resources = priorResources
 		} else {
-			state.Resources = types.MapValueMust(types.StringType, map[string]attr.Value{})
-		}
-	}
+			jsonManifest, err := convertYAMLManifestToJSON(r.Manifest)
+			if err != nil {
+				diags.AddError(
+					"Error converting manifest to JSON",
+					fmt.Sprintf("Unable to convert manifest to JSON: %s", err),
+				)
+				return diags
+			}
+			sensitiveValues := sensitiveSetValues(ctx, state.SetSensitive)
+			if len(woValues) > 0 {
+				sensitiveValues = append(sensitiveValues, woValues...)
+			}
+			manifest := redactSensitiveValues(string(jsonManifest), sensitiveValues)
+			state.Manifest = types.StringValue(manifest)
 
-	// NOTE Don't retrieve values if write-only is being used.
-	// It is not possible to pick out which values are write-only
-	// at read time because write-only values are ephemeral
-	valuesstr := types.StringValue("{}")
-	if state.SetWORevision.ValueInt64() <= 0 {
-		valuesstr = types.StringValue(values)
+			resources, resDiags := getLiveResources(ctx, r, meta, sensitiveValues)
+			diags.Append(resDiags...)
+
+			if !resDiags.HasError() {
+				resMap, resConvDiags := mapToTerraformStringMap(ctx, resources)
+				diags.Append(resConvDiags...)
+
+				if resConvDiags.HasError() {
+					state.Resources = types.MapValueMust(types.StringType, map[string]attr.Value{})
+				} else {
+					state.Resources = resMap
+				}
+			} else {
+				state.Resources = types.MapValueMust(types.StringType, map[string]attr.Value{})
+			}
+		}
 	}
 
 	// Create metadata as a slice of maps
@@ -2032,7 +2366,7 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 	}
 
 	if plan.Lint.ValueBool() {
-		diags := resourceReleaseValidate(ctx, &plan, meta, cpo)
+		diags := resourceReleaseValidate(ctx, &plan, &config, meta, cpo)
 		if diags.HasError() {
 			resp.Diagnostics.Append(diags...)
 			return
@@ -2042,13 +2376,14 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 
 	if meta.ExperimentEnabled("manifest") {
 		// Check if all necessary values are known
-		if valuesUnknown(plan) {
+		if valuesUnknown(plan, &config) {
 			tflog.Debug(ctx, "not all values are known, skipping dry run to render manifest")
 			plan.Manifest = types.StringUnknown()
 			plan.Resources = types.MapUnknown(types.StringType)
 			if config.Version.IsNull() {
 				plan.Version = types.StringUnknown()
 			}
+			planMetadata(&plan, state)
 			resp.Plan.Set(ctx, &plan)
 			return
 		}
@@ -2099,6 +2434,12 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			if resp.Diagnostics.HasError() {
 				return
 			}
+			if plan.SetWORevision.ValueInt64() > 0 {
+				resp.Diagnostics.Append(applyWriteOnlyValues(ctx, &config, values)...)
+				if resp.Diagnostics.HasError() {
+					return
+				}
+			}
 
 			tflog.Debug(ctx, fmt.Sprintf("%s performing dry run install", logID))
 			dry, err := install.Run(chart, values)
@@ -2124,6 +2465,9 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 				return
 			}
 			valuesMap := sensitiveSetValues(ctx, plan.SetSensitive)
+			if plan.SetWORevision.ValueInt64() > 0 {
+				valuesMap = append(valuesMap, sensitiveSetValues(ctx, config.SetWO)...)
+			}
 			manifest := redactSensitiveValues(string(jsonManifest), valuesMap)
 			plan.Manifest = types.StringValue(manifest)
 			resources, resDiags := getDryRunResources(ctx, dry, meta, valuesMap)
@@ -2133,6 +2477,7 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			}
 			plan.Resources, diags = types.MapValueFrom(ctx, types.StringType, resources)
 			resp.Diagnostics.Append(diags...)
+			planMetadata(&plan, state)
 			resp.Plan.Set(ctx, &plan)
 			return
 		}
@@ -2144,6 +2489,7 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			}
 			plan.Manifest = types.StringNull()
 			plan.Resources = types.MapNull(types.StringType)
+			planMetadata(&plan, state)
 			resp.Plan.Set(ctx, &plan)
 			return
 		} else if err != nil {
@@ -2177,6 +2523,12 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 		if resp.Diagnostics.HasError() {
 			return
 		}
+		if plan.SetWORevision.ValueInt64() > 0 {
+			resp.Diagnostics.Append(applyWriteOnlyValues(ctx, &config, values)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+		}
 
 		tflog.Debug(ctx, fmt.Sprintf("%s performing dry run upgrade", logID))
 		dry, err := upgrade.Run(name, chart, values)
@@ -2187,6 +2539,7 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			plan.Version = types.StringNull()
 			plan.Manifest = types.StringNull()
 			plan.Resources = types.MapNull(types.StringType)
+			planMetadata(&plan, state)
 			resp.Plan.Set(ctx, &plan)
 			return
 		} else if err != nil {
@@ -2200,6 +2553,9 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			return
 		}
 		valuesMap := sensitiveSetValues(ctx, plan.SetSensitive)
+		if plan.SetWORevision.ValueInt64() > 0 {
+			valuesMap = append(valuesMap, sensitiveSetValues(ctx, config.SetWO)...)
+		}
 		manifest := redactSensitiveValues(string(jsonManifest), valuesMap)
 		plan.Manifest = types.StringValue(manifest)
 		resources, resDiags := getDryRunResources(ctx, dry, meta, valuesMap)
@@ -2265,8 +2621,16 @@ You should update the version in your configuration to %[2]q, or remove the vers
 		}
 	}
 
-	if recomputeMetadata(plan, state) {
-		tflog.Debug(ctx, fmt.Sprintf("%s Metadata has changes, setting to unknown", logID))
+	planMetadata(&plan, state)
+	resp.Plan.Set(ctx, &plan)
+}
+
+// planMetadata must run on every ModifyPlan path that sets a plan. Terraform
+// re-runs ModifyPlan at apply time once unknown inputs are known, and that
+// pass can take a different early return; if only one pass normalizes
+// metadata, the final plan disagrees with the initial one.
+func planMetadata(plan *HelmReleaseModel, state *HelmReleaseModel) {
+	if recomputeMetadata(*plan, state) {
 		plan.Metadata = types.ObjectUnknown(metadataAttrTypes())
 	}
 
@@ -2276,8 +2640,6 @@ You should update the version in your configuration to %[2]q, or remove the vers
 	if plan.Metadata.IsUnknown() {
 		plan.Metadata = unknownMetadata()
 	}
-
-	resp.Plan.Set(ctx, &plan)
 }
 
 // unknownMetadata is a known metadata object whose attributes are all unknown.
@@ -2323,10 +2685,13 @@ func recomputeMetadata(plan HelmReleaseModel, state *HelmReleaseModel) bool {
 	if !plan.SetList.Equal(state.SetList) {
 		return true
 	}
+	if !plan.SetWORevision.Equal(state.SetWORevision) {
+		return true
+	}
 	return false
 }
 
-func resourceReleaseValidate(ctx context.Context, model *HelmReleaseModel, meta *Meta, cpo *action.ChartPathOptions) diag.Diagnostics {
+func resourceReleaseValidate(ctx context.Context, model *HelmReleaseModel, config *HelmReleaseModel, meta *Meta, cpo *action.ChartPathOptions) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	cpo, name, chartDiags := chartPathOptions(model, meta, cpo)
@@ -2340,6 +2705,12 @@ func resourceReleaseValidate(ctx context.Context, model *HelmReleaseModel, meta 
 	diags.Append(valuesDiags...)
 	if diags.HasError() {
 		return diags
+	}
+	if config != nil && model.SetWORevision.ValueInt64() > 0 && !setWOUnknown(ctx, config) {
+		diags.Append(applyWriteOnlyValues(ctx, config, values)...)
+		if diags.HasError() {
+			return diags
+		}
 	}
 
 	lintDiags := lintChart(meta, name, cpo, values)
@@ -2515,8 +2886,27 @@ func parseImportIdentifier(id string) (string, string, error) {
 	return parts[0], parts[1], nil
 }
 
-// returns true if any values, set_list, set, set_sensitive are unknown
-func valuesUnknown(plan HelmReleaseModel) bool {
+func setWOUnknown(ctx context.Context, config *HelmReleaseModel) bool {
+	if config == nil || config.SetWO.IsNull() {
+		return false
+	}
+	if config.SetWO.IsUnknown() {
+		return true
+	}
+	var setvals []setResourceModel
+	if diags := config.SetWO.ElementsAs(ctx, &setvals, false); diags.HasError() {
+		return true
+	}
+	for _, s := range setvals {
+		if s.Name.IsUnknown() || s.Value.IsUnknown() || s.Type.IsUnknown() {
+			return true
+		}
+	}
+	return false
+}
+
+// returns true if any values, set_list, set, set_sensitive, or set_wo are unknown
+func valuesUnknown(plan HelmReleaseModel, config *HelmReleaseModel) bool {
 	if plan.Values.IsUnknown() {
 		return true
 	}
@@ -2546,12 +2936,16 @@ func valuesUnknown(plan HelmReleaseModel) bool {
 		}
 	}
 
-	setList := []setResourceModel{}
-	plan.Set.ElementsAs(context.Background(), &setList, false)
+	setList := []set_listResourceModel{}
+	plan.SetList.ElementsAs(context.Background(), &setList, false)
 	for _, s := range setList {
 		if s.Value.IsUnknown() {
 			return true
 		}
+	}
+
+	if config != nil && plan.SetWORevision.ValueInt64() > 0 && setWOUnknown(context.Background(), config) {
+		return true
 	}
 
 	return false
