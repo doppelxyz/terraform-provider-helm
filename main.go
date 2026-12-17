@@ -29,8 +29,9 @@ func main() {
 	}
 
 	opts := providerserver.ServeOpts{
-		// Must match required_providers.source in consumers (lightdash TFC workspace).
-		Address:         "app.terraform.io/doppel/helm",
+		// Must match required_providers.source. Consumers use doppelxyz/helm,
+		// which is registry.terraform.io/doppelxyz/helm.
+		Address:         "registry.terraform.io/doppelxyz/helm",
 		Debug:           debug,
 		ProtocolVersion: 6,
 	}
