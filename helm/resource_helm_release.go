@@ -2383,12 +2383,7 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			if config.Version.IsNull() {
 				plan.Version = types.StringUnknown()
 			}
-			if recomputeMetadata(plan, state) {
-				plan.Metadata = types.ObjectUnknown(metadataAttrTypes())
-			}
-			if plan.Metadata.IsUnknown() {
-				plan.Metadata = unknownMetadata()
-			}
+			planMetadata(&plan, state)
 			resp.Plan.Set(ctx, &plan)
 			return
 		}
@@ -2482,6 +2477,7 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			}
 			plan.Resources, diags = types.MapValueFrom(ctx, types.StringType, resources)
 			resp.Diagnostics.Append(diags...)
+			planMetadata(&plan, state)
 			resp.Plan.Set(ctx, &plan)
 			return
 		}
@@ -2493,6 +2489,7 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			}
 			plan.Manifest = types.StringNull()
 			plan.Resources = types.MapNull(types.StringType)
+			planMetadata(&plan, state)
 			resp.Plan.Set(ctx, &plan)
 			return
 		} else if err != nil {
@@ -2542,6 +2539,7 @@ func (r *HelmRelease) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 			plan.Version = types.StringNull()
 			plan.Manifest = types.StringNull()
 			plan.Resources = types.MapNull(types.StringType)
+			planMetadata(&plan, state)
 			resp.Plan.Set(ctx, &plan)
 			return
 		} else if err != nil {
@@ -2623,8 +2621,16 @@ You should update the version in your configuration to %[2]q, or remove the vers
 		}
 	}
 
-	if recomputeMetadata(plan, state) {
-		tflog.Debug(ctx, fmt.Sprintf("%s Metadata has changes, setting to unknown", logID))
+	planMetadata(&plan, state)
+	resp.Plan.Set(ctx, &plan)
+}
+
+// planMetadata must run on every ModifyPlan path that sets a plan. Terraform
+// re-runs ModifyPlan at apply time once unknown inputs are known, and that
+// pass can take a different early return; if only one pass normalizes
+// metadata, the final plan disagrees with the initial one.
+func planMetadata(plan *HelmReleaseModel, state *HelmReleaseModel) {
+	if recomputeMetadata(*plan, state) {
 		plan.Metadata = types.ObjectUnknown(metadataAttrTypes())
 	}
 
@@ -2634,8 +2640,6 @@ You should update the version in your configuration to %[2]q, or remove the vers
 	if plan.Metadata.IsUnknown() {
 		plan.Metadata = unknownMetadata()
 	}
-
-	resp.Plan.Set(ctx, &plan)
 }
 
 // unknownMetadata is a known metadata object whose attributes are all unknown.
