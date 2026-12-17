@@ -46,3 +46,14 @@ func TestMetadataValuesIsSensitive(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, values.Sensitive)
 }
+
+func TestUnknownMetadata_IsKnownWithUnknownAttributes(t *testing.T) {
+	md := unknownMetadata()
+
+	require.False(t, md.IsUnknown())
+	require.False(t, md.IsNull())
+	assert.Equal(t, metadataAttrTypes(), md.AttributeTypes(context.Background()))
+	for name, v := range md.Attributes() {
+		assert.True(t, v.IsUnknown(), "metadata.%s should be unknown", name)
+	}
+}
