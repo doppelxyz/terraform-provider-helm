@@ -402,7 +402,12 @@ func (r *HelmRelease) Schema(ctx context.Context, req resource.SchemaRequest, re
 						Description: "Version is an int32 which represents the version of the release",
 					},
 					"values": schema.StringAttribute{
-						Computed:    true,
+						Computed: true,
+						// cloakSetValue cannot follow list-index paths such as
+						// extraEnv[0].value, and `set` values are never cloaked, so
+						// the JSON can still carry credentials. Sensitive masks the
+						// prior and planned value alike in plan output.
+						Sensitive:   true,
 						Description: "Set of extra values. added to the chart. The sensitive data is cloaked. JSON encoded.",
 					},
 					"version": schema.StringAttribute{
@@ -1610,6 +1615,19 @@ func logValues(ctx context.Context, values map[string]interface{}, state *HelmRe
 	return diags
 }
 
+// cloakedValuesJSON encodes a release's values for metadata.values. Path
+// cloaking misses list-index paths, so every set_sensitive value is also
+// redacted wherever it appears in the encoded JSON.
+func cloakedValuesJSON(ctx context.Context, config map[string]interface{}, state *HelmReleaseModel) (string, error) {
+	configClone := deepCloneMap(config)
+	cloakSetValues(configClone, state)
+	v, err := json.Marshal(configClone)
+	if err != nil {
+		return "", err
+	}
+	return redactSensitiveValues(string(v), sensitiveSetValues(ctx, state.SetSensitive)), nil
+}
+
 func cloakSetValues(config map[string]interface{}, state *HelmReleaseModel) {
 	if !state.SetSensitive.IsNull() {
 		var setSensitiveList []setResourceModel
@@ -1690,10 +1708,7 @@ func setReleaseAttributes(ctx context.Context, state *HelmReleaseModel, identity
 	// Cloak sensitive values in the release config
 	values := "{}"
 	if r.Config != nil {
-		// Deep clone the config to avoid modifying the original
-		configClone := deepCloneMap(r.Config)
-		cloakSetValues(configClone, state)
-		v, err := json.Marshal(configClone)
+		v, err := cloakedValuesJSON(ctx, r.Config, state)
 		if err != nil {
 			diags.AddError(
 				"Error marshaling values",
@@ -1701,7 +1716,7 @@ func setReleaseAttributes(ctx context.Context, state *HelmReleaseModel, identity
 			)
 			return diags
 		}
-		values = string(v)
+		values = v
 	}
 
 	// Handling the helm release if manifest experiment is enabled
